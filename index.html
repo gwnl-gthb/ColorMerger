@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Mélange OKLab GPU avancé</title>
+    <style>
+      body {
+        font-family: Arial;
+        padding: 20px;
+      }
+      .color-row {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        margin-bottom: 10px;
+        flex-wrap: wrap;
+      }
+      input[type="number"] {
+        width: 60px;
+      }
+      .result {
+        margin-top: 20px;
+        display: flex;
+        gap: 20px;
+      }
+      .box {
+        width: 240px;
+        height: 160px;
+        border-radius: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: white;
+        font-weight: bold;
+      }
+      canvas {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Mélange perceptuel OKLab (GPU)</h2>
+    <h3>Analyser une image</h3>
+    <input type="file" id="imageInput" accept="image/*" />
+    <br /><br />
+    <canvas id="imageCanvas" style="display: none"></canvas>
+
+    <div id="colors"></div>
+    <button onclick="addColor()">Ajouter couleur</button>
+
+    <div class="result">
+      <div id="oklabBox" class="box">OKLab GPU</div>
+    </div>
+
+    <canvas id="glcanvas" width="1" height="1"></canvas>
+
+    <h3>Historique des analyses</h3>
+    <table border="1" cellpadding="8" style="border-collapse: collapse">
+      <thead>
+        <tr>
+          <th>Image</th>
+          <th>Mélange OKLab</th>
+          <th>RGB</th>
+        </tr>
+      </thead>
+      <tbody id="historyTable"></tbody>
+    </table>
+
+    <script>
+      // ======================
+      // WebGL Setup
+      // ======================
+
+      const gl = document.getElementById("glcanvas").getContext("webgl");
+
+      const vertexSrc = `
+attribute vec2 position;
+void main(){
+  gl_Position = vec4(position,0.0,1.0);
+}`;
+
+      const fragmentSrc = `
+precision highp float;
+
+uniform vec3 colors[8];
+uniform float weights[8];
+uniform int count;
+
+vec3 srgbToLinear(vec3 c){
+  return mix(c/12.92, pow((c+0.055)/1.055, vec3(2.4)), step(0.04045,c));
+}
+vec3 linearToSrgb(vec3 c){
+  return mix(12.92*c, 1.055*pow(c,vec3(1.0/2.4))-0.055, step(0.0031308,c));
+}
+
+vec3 rgbToOklab(vec3 c){
+  c = srgbToLinear(c);
+  float l = 0.4122214708*c.r + 0.5363325363*c.g + 0.0514459929*c.b;
+  float m = 0.2119034982*c.r + 0.6806995451*c.g + 0.1073969566*c.b;
+  float s = 0.0883024619*c.r + 0.2817188376*c.g + 0.6299787005*c.b;
+  l = pow(l,1.0/3.0);
+  m = pow(m,1.0/3.0);
+  s = pow(s,1.0/3.0);
+  return vec3(
+    0.2104542553*l + 0.7936177850*m - 0.0040720468*s,
+    1.9779984951*l - 2.4285922050*m + 0.4505937099*s,
+    0.0259040371*l + 0.7827717662*m - 0.8086757660*s
+  );
+}
+
+vec3 oklabToRgb(vec3 c){
+  float l = c.x + 0.3963377774*c.y + 0.2158037573*c.z;
+  float m = c.x - 0.1055613458*c.y - 0.0638541728*c.z;
+  float s = c.x - 0.0894841775*c.y - 1.2914855480*c.z;
+  l=l*l*l; m=m*m*m; s=s*s*s;
+  vec3 rgb = vec3(
+    4.0767416621*l - 3.3077115913*m + 0.2309699292*s,
+   -1.2684380046*l + 2.6097574011*m - 0.3413193965*s,
+   -0.0041960863*l - 0.7034186147*m + 1.7076147010*s
+  );
+  return linearToSrgb(rgb);
+}
+
+void main(){
+  vec3 mixLab = vec3(0.0);
+  for(int i=0;i<8;i++){
+    if(i>=count) break;
+    mixLab += rgbToOklab(colors[i]) * weights[i];
+  }
+  vec3 result = oklabToRgb(mixLab);
+  gl_FragColor = vec4(result,1.0);
+}
+`;
+
+      function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      }
+
+      const program = gl.createProgram();
+      gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSrc));
+      gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragmentSrc));
+      gl.linkProgram(program);
+      gl.useProgram(program);
+
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW
+      );
+
+      const pos = gl.getAttribLocation(program, "position");
+      gl.enableVertexAttribArray(pos);
+      gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+
+      // ======================
+      // Normalisation
+      // ======================
+
+      function normalize(index, newValue) {
+        const rows = [...document.querySelectorAll(".color-row")];
+        const sliders = rows.map((r) => r.querySelector(".weight"));
+        const totalOthers = sliders.reduce(
+          (s, sl, i) => (i !== index ? s + parseFloat(sl.value) : s),
+          0
+        );
+        const remain = 100 - newValue;
+
+        sliders.forEach((sl, i) => {
+          if (i !== index) {
+            sl.value =
+              totalOthers > 0
+                ? (parseFloat(sl.value) / totalOthers) * remain
+                : remain / (sliders.length - 1);
+            sl.nextElementSibling.textContent = Math.round(sl.value) + "%";
+          }
+        });
+      }
+
+      // ======================
+      // UI
+      // ======================
+
+      function addColor(hex = "#ff0000", weight = 50) {
+        const row = document.createElement("div");
+        row.className = "color-row";
+        row.innerHTML = `
+    <input type="color" class="picker" value="${hex}">
+    R:<input type="number" class="r" min="0" max="255">
+    G:<input type="number" class="g" min="0" max="255">
+    B:<input type="number" class="b" min="0" max="255">
+    <input type="range" class="weight" min="0" max="100" value="${weight}">
+    <span>${weight}%</span>
+    <button onclick="this.parentNode.remove();update()">X</button>
+  `;
+        document.getElementById("colors").appendChild(row);
+
+        const picker = row.querySelector(".picker");
+        const rInput = row.querySelector(".r");
+        const gInput = row.querySelector(".g");
+        const bInput = row.querySelector(".b");
+        const slider = row.querySelector(".weight");
+        const span = row.querySelector("span");
+
+        function hexToRgb(hex) {
+          const v = parseInt(hex.slice(1), 16);
+          return { r: (v >> 16) & 255, g: (v >> 8) & 255, b: v & 255 };
+        }
+        function rgbToHex(r, g, b) {
+          return (
+            "#" + [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("")
+          );
+        }
+
+        function syncFromPicker() {
+          const rgb = hexToRgb(picker.value);
+          rInput.value = rgb.r;
+          gInput.value = rgb.g;
+          bInput.value = rgb.b;
+          update();
+        }
+
+        function syncFromRGB() {
+          const r = parseInt(rInput.value) || 0;
+          const g = parseInt(gInput.value) || 0;
+          const b = parseInt(bInput.value) || 0;
+          picker.value = rgbToHex(r, g, b);
+          update();
+        }
+
+        picker.addEventListener("input", syncFromPicker);
+        rInput.addEventListener("input", syncFromRGB);
+        gInput.addEventListener("input", syncFromRGB);
+        bInput.addEventListener("input", syncFromRGB);
+
+        slider.addEventListener("input", () => {
+          span.textContent = slider.value + "%";
+          const index = [...document.querySelectorAll(".color-row")].indexOf(
+            row
+          );
+          normalize(index, parseFloat(slider.value));
+          update();
+        });
+
+        syncFromPicker();
+      }
+
+      function update() {
+        const rows = [...document.querySelectorAll(".color-row")];
+        const colors = [];
+        const weights = [];
+
+        rows.forEach((r) => {
+          const rr = parseInt(r.querySelector(".r").value) / 255;
+          const gg = parseInt(r.querySelector(".g").value) / 255;
+          const bb = parseInt(r.querySelector(".b").value) / 255;
+          colors.push(rr, gg, bb);
+          weights.push(parseFloat(r.querySelector(".weight").value) / 100);
+        });
+
+        gl.uniform3fv(
+          gl.getUniformLocation(program, "colors"),
+          new Float32Array(colors)
+        );
+        gl.uniform1fv(
+          gl.getUniformLocation(program, "weights"),
+          new Float32Array(weights)
+        );
+        gl.uniform1i(gl.getUniformLocation(program, "count"), rows.length);
+
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        const px = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+
+        const rgb = `rgb(${px[0]},${px[1]},${px[2]})`;
+        const box = document.getElementById("oklabBox");
+        box.style.background = rgb;
+        box.textContent = rgb;
+      }
+
+      addColor("#ff0000", 50);
+      addColor("#0000ff", 50);
+
+      // ======================
+      // Analyse Image
+      // ======================
+
+      document
+        .getElementById("imageInput")
+        .addEventListener("change", handleImage);
+
+      function handleImage(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+
+        img.onload = () => {
+          analyzeImage(img);
+          URL.revokeObjectURL(url);
+        };
+
+        img.src = url;
+      }
+
+      function analyzeImage(img) {
+        const canvas = document.getElementById("imageCanvas");
+        const ctx = canvas.getContext("2d");
+
+        const maxSize = 200;
+        const scale = Math.min(maxSize / img.width, maxSize / img.height, 1);
+
+        canvas.width = img.width * scale;
+        canvas.height = img.height * scale;
+
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+
+        const colorMap = {};
+        const quant = 32;
+
+        for (let i = 0; i < data.length; i += 4) {
+          let r = Math.floor(data[i] / quant) * quant;
+          let g = Math.floor(data[i + 1] / quant) * quant;
+          let b = Math.floor(data[i + 2] / quant) * quant;
+          const key = r + "," + g + "," + b;
+          colorMap[key] = (colorMap[key] || 0) + 1;
+        }
+
+        const totalPixels = canvas.width * canvas.height;
+
+        const sorted = Object.entries(colorMap)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8);
+
+        // Injection couleurs
+        document.getElementById("colors").innerHTML = "";
+
+        sorted.forEach((entry) => {
+          const [key, count] = entry;
+          const [r, g, b] = key.split(",").map(Number);
+          const percent = (count / totalPixels) * 100;
+          const hex =
+            "#" +
+            [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("");
+          addColor(hex, percent);
+        });
+
+        update();
+
+        // Lire résultat GPU
+        const px = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+
+        const rgbString = `rgb(${px[0]},${px[1]},${px[2]})`;
+
+        addHistoryRow(img.src, rgbString, px);
+      }
+
+      // ======================
+      // Historique
+      // ======================
+
+      function addHistoryRow(imageSrc, rgbString, px) {
+        const table = document.getElementById("historyTable");
+
+        const row = document.createElement("tr");
+
+        row.innerHTML = `
+  <td>
+    <img src="${imageSrc}" width="120">
+  </td>
+  <td>
+    <div style="
+      width:120px;
+      height:80px;
+      background:${rgbString};
+      border-radius:8px;">
+    </div>
+  </td>
+  <td>
+    R:${px[0]}<br>
+    G:${px[1]}<br>
+    B:${px[2]}
+  </td>
+`;
+
+        table.appendChild(row);
+      }
+    </script>
+  </body>
+</html>
